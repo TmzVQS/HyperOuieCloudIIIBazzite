@@ -18,6 +18,10 @@ pub const SERVICE: &str = "hyperouie.service";
 pub const UDEV_RULE: &str = "/etc/udev/rules.d/70-hyperouie-casque.rules";
 /// Alias systemd du casque branché (posé par la règle udev).
 pub const DEVICE_UNIT: &str = "sys-hyperouie-casque.device";
+/// Lance les effets à l'ouverture de session quand le casque est déjà branché :
+/// systemd ne déclenche les services liés à un périphérique que lorsqu'il
+/// apparaît, pas s'il était là avant la session (cas du casque laissé branché).
+pub const BOOT_SERVICE: &str = "hyperouie-demarrage.service";
 
 /// Produits HyperX Cloud III connus (vendeur 03f0).
 pub const PRODUCTS: [&str; 3] = ["0ace", "089d", "03cc"];
@@ -61,6 +65,7 @@ fn settings_path() -> PathBuf { config_dir().join("reglages.json") }
 fn conf_path() -> PathBuf { config_dir().join("hyperouie-pipewire.conf") }
 fn sofa_path() -> PathBuf { home().join(".local/share/HyperOuie/kemar.sofa") }
 fn unit_path() -> PathBuf { home().join(".config/systemd/user").join(SERVICE) }
+fn boot_unit_path() -> PathBuf { home().join(".config/systemd/user").join(BOOT_SERVICE) }
 
 pub fn load() -> Settings {
     std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
@@ -283,6 +288,22 @@ WantedBy={wanted}
 "#, conf = conf_path().display())
 }
 
+fn build_boot_unit() -> String {
+    format!(r#"# Fichier écrit par Hyper Ouie : ne pas modifier à la main.
+[Unit]
+Description=Hyper Ouie : effets du casque déjà branché à l'ouverture de session
+After=pipewire.service wireplumber.service
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/systemctl --user -q is-active {DEVICE_UNIT}
+ExecStart=/usr/bin/systemctl --user --no-block start {SERVICE}
+
+[Install]
+WantedBy=default.target
+"#)
+}
+
 /// Chemin du programme à relancer depuis le service (l'AppImage si on en vient).
 pub fn self_exe() -> Option<String> {
     std::env::var("APPIMAGE").ok().filter(|s| !s.is_empty())
@@ -322,7 +343,10 @@ pub fn write_conf(s: &Settings, d: &Devices) -> Result<(), String> {
 pub fn conf_outdated(s: &Settings, d: &Devices) -> bool {
     let Some(sink) = &d.sink else { return false };
     let want = build_conf(s, sink, d.source.as_deref(), &sofa_path().display().to_string());
-    std::fs::read_to_string(conf_path()).map(|c| c != want).unwrap_or(true)
+    let conf_old = std::fs::read_to_string(conf_path()).map(|c| c != want).unwrap_or(true);
+    let boot_old = d.rule_installed
+        && std::fs::read_to_string(boot_unit_path()).map(|c| c != build_boot_unit()).unwrap_or(true);
+    conf_old || boot_old
 }
 
 /// Écrit le service systemd et l'active (sans le relancer).
@@ -330,10 +354,17 @@ pub fn write_unit(s: &Settings, d: &Devices) -> Result<(), String> {
     let _ = std::fs::create_dir_all(unit_path().parent().unwrap());
     let st = if s.sidetone && d.rule_installed { self_exe().map(|e| format!("\"{e}\" --retour-micro")) } else { None };
     // L'ancienne cible d'installation doit être retirée avant d'écrire la nouvelle.
-    let _ = systemctl(&["disable", SERVICE]);
+    let _ = systemctl(&["disable", SERVICE, BOOT_SERVICE]);
     std::fs::write(unit_path(), build_unit(d.rule_installed, st)).map_err(|e| e.to_string())?;
+    if d.rule_installed {
+        std::fs::write(boot_unit_path(), build_boot_unit()).map_err(|e| e.to_string())?;
+    } else {
+        let _ = std::fs::remove_file(boot_unit_path());
+    }
     systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", SERVICE])
+    systemctl(&["enable", SERVICE])?;
+    if d.rule_installed { systemctl(&["enable", BOOT_SERVICE])?; }
+    Ok(())
 }
 
 /// Écrit la configuration et (re)lance ou arrête la chaîne d'effets.
@@ -341,6 +372,7 @@ pub fn apply(s: &Settings) -> Result<String, String> {
     let d = scan();
     set_upmix_dropins(s.enabled && s.spatial);
     if !s.enabled {
+        let _ = systemctl(&["disable", BOOT_SERVICE]);
         let _ = systemctl(&["disable", "--now", SERVICE]);
         let d = wait_for(|d| !d.ouie_sink);
         if let Some(k) = &d.sink { let _ = run("pactl", &["set-default-sink", k]); }
